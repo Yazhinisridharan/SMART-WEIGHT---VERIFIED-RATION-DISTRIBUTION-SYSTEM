@@ -1,0 +1,206 @@
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import models
+from datetime import datetime
+import json
+from decimal import Decimal
+
+class CustomJSONProvider(Flask.json_provider_class):
+    def default(self, obj):
+        if isinstance(obj, Decimal):
+            return float(obj)
+        return super().default(obj)
+
+app = Flask(__name__)
+app.json = CustomJSONProvider(app)
+CORS(app)
+
+@app.route('/api/login', methods=['POST'])
+def login():
+    data = request.json
+    phone = data.get('rationCardId') or data.get('phone')
+    password = data.get('password')
+    user = models.login_user(phone, password)
+    if user:
+        return jsonify({"success": True, "user": user}), 200
+    return jsonify({"success": False, "message": "Invalid credentials"}), 401
+
+@app.route('/api/stats', methods=['GET'])
+def get_stats():
+    stats = models.get_dashboard_stats()
+    return jsonify({"success": True, "data": stats}), 200
+
+@app.route('/api/transactions', methods=['GET'])
+def get_transactions():
+    user_id = request.args.get('user_id')
+    if user_id:
+        txns = models.get_transactions_by_user(user_id)
+    else:
+        txns = models.get_all_transactions()
+    return jsonify({"success": True, "data": txns}), 200
+
+@app.route('/api/shops', methods=['GET'])
+def get_shops():
+    shops = models.get_all_shops()
+    return jsonify({"success": True, "data": shops}), 200
+
+@app.route('/api/shops/<shop_id>/detail', methods=['GET'])
+def get_shop_detail(shop_id):
+    shop = models.get_shop_by_id(shop_id)
+    if not shop:
+        return jsonify({"success": False, "message": "Shop not found"}), 404
+    transactions = models.get_shop_transactions(shop_id)
+    alerts = models.get_shop_alerts(shop_id)
+    
+    # Compute stats
+    total = len(transactions)
+    correct = sum(1 for t in transactions if t['status'] == 'Correct')
+    under = sum(1 for t in transactions if t['status'] == 'Underweight')
+    over = sum(1 for t in transactions if t['status'] == 'Overweight')
+    total_qty = sum(t['measured_qty'] for t in transactions)
+    compliance = round((correct / total * 100), 1) if total > 0 else 100.0
+    
+    return jsonify({
+        "success": True,
+        "data": {
+            "shop": shop,
+            "transactions": transactions,
+            "alerts": alerts,
+            "stats": {
+                "total": total,
+                "correct": correct,
+                "underweight": under,
+                "overweight": over,
+                "total_qty": round(total_qty, 2),
+                "compliance": compliance
+            }
+        }
+    }), 200
+
+@app.route('/api/shops/<shop_id>/toggle', methods=['POST'])
+def toggle_shop(shop_id):
+    success = models.toggle_shop_status(shop_id)
+    if success:
+        return jsonify({"success": True, "message": "Shop status toggled"}), 200
+    return jsonify({"success": False, "message": "Failed to toggle status"}), 400
+
+@app.route('/api/users', methods=['GET'])
+def get_users():
+    users = models.get_all_users()
+    return jsonify({"success": True, "data": users}), 200
+
+@app.route('/api/simulation/transaction', methods=['POST'])
+def receive_iot_data():
+    """Endpoint for IoT Simulator to send weight readings"""
+    data = request.json
+    try:
+        # Expected data from hardware IoT
+        entitled_qty = float(data['entitled_qty'])
+        measured_qty = float(data['measured_qty'])
+        difference = abs(measured_qty - entitled_qty)
+        
+        status = 'Correct'
+        if measured_qty > entitled_qty:
+            status = 'Overweight'
+        elif measured_qty < entitled_qty:
+            status = 'Underweight'
+            
+        now = datetime.now()
+        
+        tx_data = {
+            'transaction_id': f"TXN-{int(now.timestamp())}",
+            'shop_id': data.get('shop_id', 'SHOP-001'),
+            'user_id': data.get('user_id', 2), # Default User
+            'item_name': data.get('item_name', 'Rice'),
+            'entitled_qty': entitled_qty,
+            'measured_qty': measured_qty,
+            'difference': round(difference, 2),
+            'status': status,
+            'transaction_date': now.strftime("%Y-%m-%d"),
+            'transaction_time': now.strftime("%H:%M:%S"),
+            'transaction_month': now.strftime("%m-%Y")
+        }
+        
+        models.add_transaction(tx_data)
+        
+        return jsonify({
+            "success": True, 
+            "message": "Transaction recorded from hardware sensor.",
+            "status": status,
+            "difference": difference
+        }), 201
+        
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+
+@app.route('/api/feedback', methods=['POST'])
+def submit_feedback():
+    data = request.json
+    success = models.add_feedback(data)
+    if success:
+        return jsonify({"success": True, "message": "Feedback submitted successfully"}), 201
+    return jsonify({"success": False, "message": "Failed to submit feedback"}), 400
+
+@app.route('/api/shops/<shop_id>/status', methods=['GET'])
+def get_shop_status(shop_id):
+    try:
+        status_data = models.get_shop_crowd_status(shop_id)
+        return jsonify({"success": True, "data": status_data})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+
+@app.route('/api/shops', methods=['POST'])
+def add_shop():
+    data = request.json
+    shop_id = data.get('shop_id')
+    location = data.get('location')
+    in_charge_name = data.get('in_charge_name')
+    if not shop_id or not location or not in_charge_name:
+        return jsonify({"success": False, "message": "All fields are required"}), 400
+    success = models.add_shop(data)
+    if success:
+        return jsonify({"success": True, "message": f"Shop {shop_id} added successfully"}), 201
+    return jsonify({"success": False, "message": "Failed to add shop. Shop ID may already exist."}), 400
+
+@app.route('/api/issues', methods=['GET'])
+def get_issues():
+    issues = models.get_all_issues()
+    return jsonify({"success": True, "data": issues}), 200
+
+@app.route('/api/issues/resolve', methods=['POST'])
+def resolve_issue():
+    data = request.json
+    issue_id = data.get('issue_id')
+    resolution_note = data.get('resolution_note', '')
+    if not issue_id:
+        return jsonify({"success": False, "message": "Issue ID required"}), 400
+    success = models.resolve_issue(issue_id, resolution_note)
+    if success:
+        return jsonify({"success": True, "message": "Issue resolved successfully"}), 200
+    return jsonify({"success": False, "message": "Failed to resolve issue"}), 400
+
+@app.route('/api/reports', methods=['GET'])
+def get_reports():
+    filters = {
+        'month': request.args.get('month', ''),
+        'district': request.args.get('district', ''),
+        'item': request.args.get('item', '')
+    }
+    report = models.get_report_data(filters)
+    return jsonify({"success": True, "data": report}), 200
+
+@app.route('/api/alerts/create', methods=['POST'])
+def create_system_alert():
+    data = request.json
+    success = models.add_system_alert(data)
+    if success:
+        return jsonify({"success": True, "message": "Alert created successfully"}), 201
+    return jsonify({"success": False, "message": "Failed to create alert"}), 400
+
+@app.route('/api/reports/filters', methods=['GET'])
+def get_filters():
+    options = models.get_filter_options()
+    return jsonify({"success": True, "data": options}), 200
+
+if __name__ == '__main__':
+    app.run(debug=True, port=5000)
